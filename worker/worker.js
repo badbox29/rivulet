@@ -12,6 +12,17 @@
  *   POST /auth/migrate           → token → Google (one-way) → { ok, kvKey, profile }
  *   GET  /storage/:key/profile   → read blob (or 410 / X-Token-Migrated)
  *   PUT  /storage/:key/profile   → write blob
+ *   GET  /notify/:key            → ntfy settings (signed like storage)
+ *   PUT  /notify/:key            → save ntfy settings
+ *   POST /notify/:key/test       → send a test push with the posted settings
+ *
+ * ntfy notifications (optional): add a Cron Trigger running every 5 minutes to this
+ * Worker. Each run, per account in its own timezone:
+ *   • due-soon — once a day at the chosen time, one push listing every opted-in
+ *     charge that has entered the reminder window (settings.reminderLeads in
+ *     the profile blob), each charge announced once.
+ *   • monthly summary — on the last day of the month at the summary time, one
+ *     push for next month's bills; tapping it opens ?summary=YYYY-MM.
  *
  * Auth per request:
  *   Token account  → X-Timestamp + X-Signature (HMAC over the token).
@@ -24,6 +35,9 @@
  *   profile:<key>     → the app-data blob. <key> is a token, or "google:<sub>".
  *   forward:<token>   → newToken     (legacy token → secure token upgrade)
  *   tombstone:<token> → newKey       (token → Google migration; old token retired)
+ *   notify:<key>      → ntfy settings + send bookkeeping (kept out of the
+ *                       profile blob so cron writes never race app syncs)
+ *   nindex:<key>      → '1' while notifications are on (what cron iterates)
  *
  * Env:
  *   GOOGLE_CLIENT_ID  (var)    — public OAuth client ID. '' disables Google auth.
@@ -329,6 +343,329 @@ async function authMigrate(env, request) {
   return json({ ok: true, kvKey: newKey, profile });
 }
 
+// ─── ntfy notifications ───────────────────────────────────────────
+// Bills are read straight from the profile blob (it's plain JSON), so the app
+// never has to report anything — only the ntfy settings live in notify:<key>.
+const NOTIFY_GRACE_MIN = 60;    // a late or missed cron run can still send up to an hour after
+const NOTIFY_MAX_LINES = 12;    // lines listed in one push before "+N more"
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+// Static FX table — must match FX_USD in app.js (USD per 1 unit).
+const FX_USD = { USD: 1, EUR: 1.08, GBP: 1.27, CAD: 0.73, AUD: 0.66, JPY: 0.0067, INR: 0.012, BRL: 0.18, MXN: 0.055 };
+const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+
+// Wall-clock date and minute-of-day in a timezone (Intl handles DST).
+function localParts(ms, tz) {
+  const f = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const p = Object.fromEntries(f.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, y: +p.year, m: +p.month, d: +p.day,
+           minutes: (+p.hour % 24) * 60 + (+p.minute) };
+}
+const toMinutes = hhmm => { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m; };
+
+// ── Date math on pure calendar dates (UTC midnight, no timezone drift) ──
+// Mirrors app.js stepDate/chargeDatesWithin, including the month-end clamp:
+// a bill on the 31st lands on Feb 28/29, then back on the 31st.
+function pDate(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str || '');
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null;
+}
+const dStr = d => d.toISOString().slice(0, 10);
+const dim  = (y, m0) => new Date(Date.UTC(y, m0 + 1, 0)).getUTCDate();   // days in month (m0 = 0-based)
+function addMonthsClamped(d, n, day) {
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + n, 1));
+  t.setUTCDate(Math.min(day, dim(t.getUTCFullYear(), t.getUTCMonth())));
+  return t;
+}
+function stepDate(d, freq, day) {
+  const x = new Date(d);
+  switch (freq) {
+    case 'weekly':     x.setUTCDate(x.getUTCDate() + 7);  return x;
+    case 'biweekly':   x.setUTCDate(x.getUTCDate() + 14); return x;
+    case 'fourweekly': x.setUTCDate(x.getUTCDate() + 28); return x;
+    case 'quarterly':  return addMonthsClamped(d, 3, day);
+    case 'yearly':     return addMonthsClamped(d, 12, day);
+    default:           return addMonthsClamped(d, 1, day);
+  }
+}
+function billingDay(sub) {
+  const n = Number(sub.billingDay);
+  if (Number.isInteger(n) && n >= 1 && n <= 31) return n;
+  const d = pDate(sub.nextChargeDate);
+  return d ? d.getUTCDate() : 1;
+}
+// Charge dates in [start, end). Finite plans stop after remainingPayments.
+function chargeDatesWithin(sub, start, end) {
+  const out = [];
+  let d = pDate(sub.nextChargeDate);
+  if (!d) return out;
+  const day = billingDay(sub);
+  const finite = !!(sub.isFinite && sub.remainingPayments >= 1);
+  let left = finite ? sub.remainingPayments : Infinity, guard = 0;
+  while (d < end && left > 0 && guard++ < 3000) {
+    if (d >= start) out.push(d);
+    d = stepDate(d, sub.frequency, day); left--;
+  }
+  return out;
+}
+
+function fmtMoney(n, cur) {
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: cur,
+      minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 }).format(n);
+  } catch { return `${cur} ${Number(n).toFixed(2)}`; }
+}
+const convert = (amt, from, to) => from === to ? amt : amt * (FX_USD[from] || 1) / (FX_USD[to] || 1);
+const shortDate = d => `${MONTHS[d.getUTCMonth()].slice(0, 3)} ${d.getUTCDate()}`;
+const pushesOn  = s => s.pushAlert !== false;   // opt-in, default on
+
+// Every active charge in a calendar month, sorted by date.
+function monthCharges(profile, y, m0) {
+  const start = new Date(Date.UTC(y, m0, 1)), end = new Date(Date.UTC(y, m0 + 1, 1));
+  const out = [];
+  for (const s of (profile.subscriptions || [])) {
+    if (!s || s.status !== 'active') continue;
+    for (const d of chargeDatesWithin(s, start, end)) out.push({ s, d });
+  }
+  return out.sort((a, b) => a.d - b.d || String(a.s.name).localeCompare(String(b.s.name)));
+}
+
+// Opted-in charges from today through today + lead days (active bills and
+// trials that are about to convert). Each has a stable id for de-duplication.
+function dueSoon(profile, todayStr) {
+  // Same rule as app.js normalizeLeads: [7, 1] was the old fixed default and
+  // means "default" (5) until the app syncs a real choice.
+  let leads = (profile.settings && Array.isArray(profile.settings.reminderLeads)) ? profile.settings.reminderLeads : [];
+  if (!leads.length || (leads.length === 2 && leads[0] === 7 && leads[1] === 1)) leads = [5];
+  const lead  = Math.max(0, Math.min(60, Math.max(...leads.map(Number).filter(Number.isFinite), 0)));
+  const today = pDate(todayStr);
+  const end   = new Date(today); end.setUTCDate(end.getUTCDate() + lead + 1);
+  const out = [];
+  for (const s of (profile.subscriptions || [])) {
+    if (!s || !pushesOn(s)) continue;
+    if (s.status === 'active') {
+      for (const d of chargeDatesWithin(s, today, end)) out.push({ s, d, trial: false, id: `${s.id}:${dStr(d)}` });
+    } else if (s.status === 'trial') {
+      const d = pDate(s.nextChargeDate);
+      if (d && d >= today && d < end) out.push({ s, d, trial: true, id: `trial:${s.id}:${dStr(d)}` });
+    }
+  }
+  return out.sort((a, b) => a.d - b.d);
+}
+
+function whenText(d, today) {
+  const n = Math.round((d - today) / 86400000);
+  return n <= 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`;
+}
+
+function buildDueMessage(items, todayStr, details) {
+  const today = pDate(todayStr);
+  if (!details) {
+    return { title: 'Rivulet', message: items.length === 1
+      ? 'A bill is coming up soon. Tap to see it.'
+      : `${items.length} bills are coming up soon. Tap to see them.` };
+  }
+  const line = x => `${shortDate(x.d)} · ${x.s.name || 'Untitled'} · ${fmtMoney(Number(x.s.amount) || 0, x.s.currency || 'USD')}`
+    + (x.trial ? ' (trial ends)' : '') + ` — ${whenText(x.d, today)}`;
+  const shown = items.slice(0, NOTIFY_MAX_LINES).map(line);
+  if (items.length > NOTIFY_MAX_LINES) shown.push(`+${items.length - NOTIFY_MAX_LINES} more`);
+  const title = items.length === 1
+    ? `${items[0].s.name || 'A bill'} ${items[0].trial ? 'trial ends' : 'is due'} ${whenText(items[0].d, today)}`
+    : `${items.length} bills coming up`;
+  return { title, message: shown.join('\n') };
+}
+
+function buildSummaryMessage(profile, y, m0, details) {
+  const charges = monthCharges(profile, y, m0);
+  const month = MONTHS[m0];
+  if (!charges.length) return { title: `${month} summary`, message: `No bills scheduled for ${month}.` };
+  if (!details) return { title: `${month} summary`, message: `Your ${month} bill summary is ready. Tap to view it.` };
+  const disp = (profile.settings && profile.settings.currency) || 'USD';
+  const total = charges.reduce((t, c) => t + convert(Number(c.s.amount) || 0, c.s.currency || disp, disp), 0);
+  const lines = charges.slice(0, NOTIFY_MAX_LINES).map(c =>
+    `${shortDate(c.d)} · ${c.s.name || 'Untitled'} · ${fmtMoney(Number(c.s.amount) || 0, c.s.currency || disp)}`);
+  if (charges.length > NOTIFY_MAX_LINES) lines.push(`+${charges.length - NOTIFY_MAX_LINES} more`);
+  return {
+    title: `${month}: ${charges.length} bill${charges.length === 1 ? '' : 's'} · ${fmtMoney(Math.round(total * 100) / 100, disp)}`,
+    message: lines.join('\n'),
+  };
+}
+
+// Validate settings from the app. Bookkeeping the cron owns (sent, dueRanOn,
+// summarySent, lastError) is carried over from `prev`, never taken from input.
+function cleanNotify(r, prev) {
+  if (!r || typeof r !== 'object') return { error: 'Invalid settings' };
+  const tz = typeof r.tz === 'string' ? r.tz : '';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch { return { error: 'Unknown timezone' }; }
+  if (!tz) return { error: 'Unknown timezone' };
+  let server;
+  try {
+    const u = new URL(String(r.server || 'https://ntfy.sh'));
+    if (u.protocol !== 'https:') return { error: 'ntfy server must use https://' };
+    server = u.origin + u.pathname.replace(/\/+$/, '');
+  } catch { return { error: 'Invalid ntfy server URL' }; }
+  const topic = String(r.topic || '');
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(topic)) return { error: 'Topic: 1–64 letters, numbers, - or _' };
+  const token = String(r.token || '');
+  if (token.length > 200 || /[^\x21-\x7e]/.test(token)) return { error: 'Invalid access token' };
+  const dueTime     = HHMM.test(r.dueTime || '') ? r.dueTime : null;
+  const summaryTime = HHMM.test(r.summaryTime || '') ? r.summaryTime : null;
+  if (!dueTime || !summaryTime) return { error: 'Times must be HH:MM' };
+  let appUrl = '';
+  try {
+    if (r.appUrl) {
+      const u = new URL(String(r.appUrl));
+      if (u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1') appUrl = (u.origin + u.pathname).slice(0, 300);
+    }
+  } catch {}
+  return { value: {
+    enabled: !!r.enabled, server, topic, token, tz, dueTime, summaryTime, appUrl,
+    dueEnabled: r.dueEnabled !== false, summaryEnabled: r.summaryEnabled !== false, details: r.details !== false,
+    sent: (prev && prev.sent && typeof prev.sent === 'object') ? prev.sent : {},
+    dueRanOn: (prev && prev.dueRanOn) || '', summarySent: (prev && prev.summarySent) || '',
+    lastError: (prev && prev.lastError) || '',
+  } };
+}
+
+// Settings as returned to the app (bookkeeping stripped, token kept so the
+// form can show it — the caller is the account owner).
+function publicNotify(n) {
+  const { sent, dueRanOn, summarySent, ...rest } = n;
+  return rest;
+}
+
+const withQuery = (base, q) => base ? `${base}?${q}` : '';
+
+async function sendNtfy(n, { title, message, click = '', tags = ['droplet'], priority = 3 }) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (n.token) headers.Authorization = `Bearer ${n.token}`;
+  const body = { topic: n.topic, title, message, tags, priority };
+  if (click) body.click = click;
+  try {
+    const res = await fetch(n.server + '/', { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    if (res.ok) return { ok: true, status: res.status };
+    return { ok: false, status: res.status, error: await describeFailure(res) };
+  } catch (e) {
+    return { ok: false, status: 0, error: `couldn’t connect: ${String(e && e.message || e).slice(0, 120)}` };
+  }
+}
+
+// Say who refused a send — ntfy itself, or Cloudflare / a proxy in front of it.
+async function describeFailure(res) {
+  const text = (await res.text().catch(() => '')).slice(0, 4000);
+  try {
+    const j = JSON.parse(text);
+    if (j && (j.error || j.code)) return `ntfy says ${res.status}: ${j.error || ''}${j.code ? ` (code ${j.code})` : ''}`.trim();
+  } catch {}
+  const server = res.headers.get('server') || '';
+  const title  = text.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+  if (/cloudflare/i.test(server) && /<html/i.test(text)) return `blocked by Cloudflare (HTTP ${res.status}${title ? `: ${title[1].trim()}` : ''})`;
+  const plain = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+  return `HTTP ${res.status}${server ? ` from ${server}` : ''}${plain ? `: ${plain}` : ''}`;
+}
+
+// One account's cron work. Returns { changed, sent } — the caller persists.
+async function processNotify(n, profile, now) {
+  let lp;
+  try { lp = localParts(now, n.tz); } catch { return { changed: false, sent: 0 }; }
+  let changed = false, sent = 0;
+  const stamp = res => `${new Date(now).toISOString()} — ${res.error || `HTTP ${res.status}`}`;
+
+  // 1. Due-soon digest, once a day at dueTime.
+  const dueAt = toMinutes(n.dueTime);
+  if (n.dueEnabled && n.dueRanOn !== lp.date && lp.minutes >= dueAt && lp.minutes < dueAt + NOTIFY_GRACE_MIN) {
+    // Forget charges whose date has passed so the map stays small.
+    for (const [id, date] of Object.entries(n.sent)) if (date < lp.date) { delete n.sent[id]; changed = true; }
+    const fresh = dueSoon(profile, lp.date).filter(x => !n.sent[x.id]);
+    if (!fresh.length) { n.dueRanOn = lp.date; changed = true; }
+    else {
+      const msg = buildDueMessage(fresh, lp.date, n.details);
+      const res = await sendNtfy(n, { ...msg, click: withQuery(n.appUrl, 'open=reminders'), tags: ['bell'], priority: 4 });
+      if (res.ok) { for (const x of fresh) n.sent[x.id] = dStr(x.d); n.dueRanOn = lp.date; n.lastError = ''; sent++; }
+      else n.lastError = stamp(res);   // dueRanOn untouched → retried next run within the grace window
+      changed = true;
+    }
+  }
+
+  // 2. Monthly summary on the last day of the month at summaryTime.
+  const sumAt = toMinutes(n.summaryTime);
+  const nextY = lp.m === 12 ? lp.y + 1 : lp.y, nextM0 = lp.m % 12;   // 0-based month after this one
+  const nextKey = `${nextY}-${String(nextM0 + 1).padStart(2, '0')}`;
+  if (n.summaryEnabled && lp.d === dim(lp.y, lp.m - 1) && n.summarySent !== nextKey
+      && lp.minutes >= sumAt && lp.minutes < sumAt + NOTIFY_GRACE_MIN) {
+    const msg = buildSummaryMessage(profile, nextY, nextM0, n.details);
+    const res = await sendNtfy(n, { ...msg, click: withQuery(n.appUrl, `summary=${nextKey}`), tags: ['calendar'] });
+    if (res.ok) { n.summarySent = nextKey; n.lastError = ''; sent++; }
+    else n.lastError = stamp(res);
+    changed = true;
+  }
+  return { changed, sent };
+}
+
+// Cron entry: walk every account with notifications on.
+async function runNotifications(env, now) {
+  const kv = env.RIVULET_KV;
+  let cursor, sent = 0;
+  do {
+    const listed = await kv.list({ prefix: 'nindex:', cursor });
+    for (const k of listed.keys) {
+      const key = k.name.slice('nindex:'.length);
+      try {
+        const n = await kv.get(`notify:${key}`, 'json');
+        if (!n || !n.enabled) { await kv.delete(k.name); continue; }
+        const profile = await kv.get(`profile:${key}`, 'json');
+        if (!profile) continue;
+        const r = await processNotify(n, profile, now);
+        if (r.changed) await kv.put(`notify:${key}`, JSON.stringify(n));
+        sent += r.sent;
+      } catch (e) { console.error('[notify]', key, e); }
+    }
+    cursor = listed.list_complete ? undefined : listed.cursor;
+  } while (cursor);
+  return sent;
+}
+
+// GET/PUT /notify/:key and POST /notify/:key/test — signed exactly like storage.
+async function handleNotify(env, request, key, action) {
+  if (await env.RIVULET_KV.get(`tombstone:${key}`)) return gone();
+  const method = request.method.toUpperCase();
+  const body = method === 'GET' ? '' : await request.text();
+  if (body.length > 8192) return json({ ok: false, error: 'too large' }, 413);
+  if (!await authStorage(env, method, key, request, body)) return unauthorized();
+  const prev = await env.RIVULET_KV.get(`notify:${key}`, 'json');
+
+  if (!action && method === 'GET') {
+    return prev ? json({ value: publicNotify(prev) }) : json({ error: 'not found' }, 404);
+  }
+
+  let input;
+  try { input = JSON.parse(body); } catch { return json({ ok: false, error: 'bad json' }, 400); }
+  const clean = cleanNotify(input, action === 'test' ? null : prev);
+  if (clean.error) return json({ ok: false, error: clean.error }, 400);
+  const n = clean.value;
+
+  if (action === 'test' && method === 'POST') {
+    // Throttle tests so the endpoint can't be used to spam a topic.
+    const rlKey = `rl:ntest:${key}`;
+    const count = Number(await env.RIVULET_KV.get(rlKey)) || 0;
+    if (count >= 20) return json({ ok: false, error: 'Test limit reached (20 an hour). Try again later.' }, 429);
+    await env.RIVULET_KV.put(rlKey, String(count + 1), { expirationTtl: 3600 });
+    const res = await sendNtfy(n, { title: 'Rivulet', message: 'Test notification — ntfy is working.',
+      click: withQuery(n.appUrl, 'open=reminders'), tags: ['white_check_mark'] });
+    return json({ ok: res.ok, status: res.status, error: res.ok ? undefined : (res.error || `HTTP ${res.status}`) });
+  }
+
+  if (!action && method === 'PUT') {
+    await env.RIVULET_KV.put(`notify:${key}`, JSON.stringify(n));
+    if (n.enabled) await env.RIVULET_KV.put(`nindex:${key}`, '1');
+    else await env.RIVULET_KV.delete(`nindex:${key}`);
+    return json({ ok: true, value: publicNotify(n) });
+  }
+  return json({ error: 'not found' }, 404);
+}
+
 // ─── Router ───────────────────────────────────────────────────────
 export default {
   async fetch(request, env) {
@@ -368,9 +705,19 @@ export default {
         if (request.method === 'PUT') return storagePut(env, key, request);
       }
 
+      const nm = path.match(/^\/notify\/([^/]+)(?:\/(test))?$/);
+      if (nm) return handleNotify(env, request, decodeURIComponent(nm[1]), nm[2] || '');
+
       return json({ error: 'not found' }, 404);
     } catch (err) {
       return json({ error: 'server error', detail: String(err && err.message || err) }, 500);
     }
   },
+
+  // Cron Trigger (every 5 minutes) — ntfy due-soon digests and monthly summaries.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runNotifications(env, event.scheduledTime || Date.now()));
+  },
 };
+
+export { processNotify, cleanNotify, dueSoon, monthCharges, chargeDatesWithin, localParts };   // for tests
