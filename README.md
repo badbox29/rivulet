@@ -24,7 +24,9 @@ https://badbox29.github.io/rivulet
 - **Categories** — group streams into tributaries; click a category to scope the whole dashboard to it and see its share of your flow
 - **Projected flow chart** — a cumulative SVG projection over a 6, 12, or 24-month horizon that correctly tapers as payment plans end
 - **Upcoming charges** — everything billing in the next 30 days, sorted by proximity, with soon-to-renew highlighting
-- **Reminders** — lead-time nudges for upcoming renewals, cancel-by deadlines (respecting each stream's notice period), trial endings, and recent price increases; optional once-a-day browser notification
+- **Monthly summary** — every bill scheduled in a calendar month, past and still to come, with totals; open it from the calendar icon or **This month →**, and step between months
+- **Push notifications (ntfy)** — optional, sent by your Worker through [ntfy](https://ntfy.sh): a daily push when bills enter your reminder window (per-stream opt-in, on by default), and a monthly summary the evening before the 1st that opens next month's bills when tapped
+- **Reminders** — lead-time nudges (default 5 days before, set under **Settings → Remind me**) for upcoming renewals, cancel-by deadlines (respecting each stream's notice period), trial endings, and recent price increases; optional once-a-day browser notification
 - **Price history** — record a stream's price changes over time and see them as a small line chart, colored by direction (a rise reads as cost, a drop as reclaimed flow)
 - **Leaks** — flags active streams you haven't used in a while, with the monthly amount you could reclaim
 - **Multi-currency** — enter streams in any of several currencies; mixed portfolios are normalized to your display currency at approximate rates, clearly labeled as such
@@ -133,6 +135,23 @@ Only needed if you want the Google account tier. Token-based sync works without 
 
 The app will begin routing authentication and storage operations through your Worker.
 
+#### 2f. Push notifications with ntfy (optional)
+
+1. In the Worker's **Settings → Triggers → Cron Triggers**, add `*/5 * * * *` (every 5 minutes). The free plan covers this easily.
+2. Install the **ntfy** app (iOS, Android, or [ntfy.sh/app](https://ntfy.sh/app) on desktop).
+3. In Rivulet, open **Settings → Push notifications**, turn them on, pick your times and timezone, and **Save notifications**. Subscribe to the topic shown there in the ntfy app on each device. **Send test** confirms delivery.
+
+What gets sent, in your timezone:
+
+- **Bills coming due** — once a day at your chosen time, one push listing every stream with push turned on whose charge is within your **Remind me** window. Each charge is announced once. Tapping it opens Rivulet's reminders.
+- **Monthly summary** — on the last day of each month at your chosen time, next month's bills and total. Tapping it opens that month's summary in Rivulet.
+
+A failed send is retried on later runs for up to an hour. Turn off **Include bill names and amounts** for generic wording if you'd rather the details not pass through the ntfy server.
+
+Using your own ntfy server: it must be reachable from Cloudflare over HTTPS. For iPhone delivery a self-hosted server needs `upstream-base-url: "https://ntfy.sh"`. If your server uses `auth-default-access: deny-all`, create a token with publish rights and paste it into **Access token**.
+
+> **What the Worker stores for this.** ntfy settings live at `notify:<key>` (server, topic, access token, times, timezone, and which charges were already announced), separate from your synced data so the cron never collides with app syncs. Bills themselves are read from your existing `profile:<key>` blob.
+
 ---
 
 ### 3. Accounts & Cross-Device Sync
@@ -163,6 +182,9 @@ Legacy tokens generated before the current scheme are detected at boot and offer
 | `POST` | `/auth/migrate` | Token → Google migration (HMAC-authenticated) |
 | `GET` | `/storage/:key/profile` | Read the app-data blob (410 / `X-Token-Migrated` on a migrated token) |
 | `PUT` | `/storage/:key/profile` | Write the app-data blob (HMAC signed for token accounts) |
+| `GET` | `/notify/:key` | Read ntfy settings (signed like storage) |
+| `PUT` | `/notify/:key` | Save ntfy settings; maintains the `nindex:` entry the cron walks |
+| `POST` | `/notify/:key/test` | Send a test push with the posted settings (20 an hour) |
 
 Every route except the health check is gated by `ALLOWED_ORIGINS`: a browser request from an unlisted origin is rejected with `403` before reaching any handler. Past the gate, token-account storage requests carry `X-Timestamp` and `X-Signature` headers (HMAC over the token, derived via HKDF); Google-account requests carry a `Bearer` ID token. Both are verified server-side on every call.
 
@@ -193,6 +215,7 @@ When an account is synced, that blob is mirrored to **Cloudflare KV** under your
 | Google Identity Services | Google sign-in (optional tier) | OAuth Client ID | Popup mode; ID tokens verified server-side in the Worker |
 | Web Crypto API | HMAC request signing, JWT verification | No | Native browser API |
 | Google Fonts | Display, body, and monospace typefaces | No | Loaded from the Google Fonts CDN |
+| ntfy | Push notifications (optional) | No (optional access token) | ntfy.sh or your own server; sent by the Worker's cron |
 
 No frameworks, no build step, and no vendored JavaScript libraries — the client is plain HTML, CSS, and JavaScript.
 
