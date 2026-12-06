@@ -609,11 +609,16 @@ function mergeById(remoteArr, localArr) {
 
 // ─── Auth callbacks ───────────────────────────────────────────────
 async function onSignedIn(data, isNew) {
-  App.data = mergeData(data); saveLocal(); renderApp(); consumeDeepLink();
+  App.data = mergeData(data); saveLocal();
+  // A sign-in means fresh credentials, whatever failed before it.
+  App.needsRepull = false;
+  setSyncStatus(App.data.pendingSync ? 'pending' : 'idle');
+  App.ready = true;
+  renderApp(); consumeDeepLink();
   toast(isNew ? 'Welcome to Rivulet 🌊' : 'Welcome back — syncing your streams…');
   pushToWorker();
 }
-async function onGuestReady(data) { App.data = mergeData(data); saveLocal(); renderApp(); consumeDeepLink(); }
+async function onGuestReady(data) { App.data = mergeData(data); saveLocal(); App.ready = true; renderApp(); consumeDeepLink(); }
 
 async function fetchGoogleClientId() {
   const base = getWorkerUrl().replace(/\/+$/, '');
@@ -1963,9 +1968,12 @@ function readDeepLink() {
   return link;
 }
 
+// Held while a Google sign-in is broken: the link waits for re-auth (and the
+// fresh pull that follows) instead of opening over a stale, unsynced view.
 function consumeDeepLink() {
   const link = App.pendingLink;
-  if (!link || !App.data) return;
+  if (!link || !App.data || !App.ready) return;
+  if (isAuthFailed() && Auth.isGoogleAccount()) return;
   App.pendingLink = null;
   if (link.type === 'summary') openMonthSummary(link.y, link.m0);
   else if (link.type === 'reminders') openReminders();
@@ -2265,9 +2273,17 @@ async function boot() {
     // Credentials are unusable — stop retrying and say so distinctly.
     onAuthFailure: () => setSyncStatus('authfail'),
     // Credentials repaired — resume and flush whatever is pending.
-    onAuthRestored: () => {
+    onAuthRestored: async () => {
       setSyncStatus(App.data?.pendingSync ? 'pending' : 'idle');
+      if (!App.ready) return;   // during boot — boot itself re-pulls and carries on
+      // The boot pull was rejected, so this device never got the server copy.
+      if (App.needsRepull) {
+        App.needsRepull = false;
+        const remote = await pullFromWorker();
+        if (remote) { applyRemote(remote); advanceOverdueDates(); renderApp(); }
+      }
       if (!Auth.isGuest() && App.data?.pendingSync) pushToWorker();
+      consumeDeepLink();
     },
     isDirty:        () => !!App.data?.pendingSync,
     localTimestamp: () => Number(App.data?.lastModified) || 0,
@@ -2286,9 +2302,17 @@ async function boot() {
     const remote = await pullFromWorker();
     if (remote) applyRemote(remote);
   }
+  App.needsRepull = isAuthFailed();   // pull was rejected — fetch again once credentials work
 
   const ok = await Auth.bootCheck(tokenBeforePull);
-  if (!ok) { renderApp(); return; }
+  if (!ok) { renderApp(); return; }   // re-auth screen is coming; onSignedIn resumes
+
+  // bootCheck repaired the credential silently — get the copy the first pull missed.
+  if (App.needsRepull && !isAuthFailed()) {
+    App.needsRepull = false;
+    const remote = await pullFromWorker();
+    if (remote) applyRemote(remote);
+  }
 
   advanceOverdueDates();   // silently step any overdue auto-renewing charge dates forward
   renderApp();
@@ -2296,6 +2320,12 @@ async function boot() {
   if (!Auth.isGuest()) startSyncPing();
   maybeSync();
   maybeNotify();
+  App.ready = true;
+
+  // The Worker rejected a Google credential that looked valid on this device
+  // (bootCheck only checks its expiry locally). Repair it now rather than
+  // leaving a red chip for the user to find: silent re-issue, then sign-in.
+  if (isAuthFailed() && Auth.isGoogleAccount()) Auth.refreshGoogleToken();
   consumeDeepLink();
 }
 

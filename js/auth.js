@@ -457,6 +457,7 @@ const Auth = (() => {
         store.set(C.storageAuthKey, idToken);
         scheduleTokenRefresh(idToken);
         C.onSignedIn(d, false);
+        _notifyAuthRestored();
         return { ok: true, isNewAccount: false, profile, keptLocal: true };
       }
 
@@ -470,6 +471,9 @@ const Auth = (() => {
       merged.workerUrl    = oldWorkerUrl || merged.workerUrl;
       merged.authMethod   = 'google';
       merged.linkedGoogle = profile;
+      // Store the new ID token BEFORE onSignedIn: hosts push from there, and a
+      // push signed with the old (expired) token 401s straight back into re-auth.
+      store.set(C.storageAuthKey, idToken);
       C.onSignedIn(merged, false);
     } else {
       // New Google account — update current data in place
@@ -479,12 +483,12 @@ const Auth = (() => {
       d.userToken    = kvKey; // kvKey is "google:<sub>" — stable permanent ID
       d.workerUrl    = oldWorkerUrl;
       C.setData(d);
+      store.set(C.storageAuthKey, idToken);   // before onSignedIn — see above
       C.onSignedIn(d, true);
     }
 
-    // Store ID token for session verification at next boot, and arm the
-    // refresh timer so the ~1h expiry doesn't silently kill sync mid-session.
-    store.set(C.storageAuthKey, idToken);
+    // Arm the refresh timer so the ~1h expiry doesn't silently kill sync
+    // mid-session. (The token itself was stored before onSignedIn.)
     scheduleTokenRefresh(idToken);
     _notifyAuthRestored();
 
