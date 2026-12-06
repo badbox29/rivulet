@@ -46,6 +46,7 @@ const STATUSES = [
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'INR', 'BRL', 'MXN'];
 
 const LEAK_DAYS = 90;
+const DEFAULT_LEAD_DAYS = 5;   // in-app reminders and ntfy due-soon pushes
 
 // ─── App state ────────────────────────────────────────────────────
 const App = {
@@ -69,7 +70,7 @@ function defaultData() {
     firstName: '', lastName: '', username: '',
     subscriptions:  [],
     paymentMethods: [],
-    settings: { currency: 'USD', flowView: 'monthly', reminderLeads: [7, 1], notifyBrowser: false,
+    settings: { currency: 'USD', flowView: 'monthly', reminderLeads: [DEFAULT_LEAD_DAYS], notifyBrowser: false,
                 capacityAmount: 0, capacityPeriod: 'monthly', theme: 'light' },
     dismissedReminders: {},   // reminderId → date dismissed (re-surfaces next cycle)
     lastNotifyDate: '',       // YYYY-MM-DD of the last browser notification (once/day)
@@ -88,13 +89,23 @@ function mergeData(raw) {
       ? raw.dismissedReminders : d.dismissedReminders,
     settings: (raw.settings && typeof raw.settings === 'object')
       ? { ...d.settings, ...raw.settings,
-          reminderLeads: Array.isArray(raw.settings.reminderLeads) ? raw.settings.reminderLeads : d.settings.reminderLeads,
+          reminderLeads: normalizeLeads(raw.settings.reminderLeads),
           capacityAmount: (Number.isFinite(+raw.settings.capacityAmount) && +raw.settings.capacityAmount > 0) ? +raw.settings.capacityAmount : 0,
           capacityPeriod: raw.settings.capacityPeriod === 'annual' ? 'annual' : 'monthly',
           theme: raw.settings.theme === 'dark' ? 'dark' : 'light' }
       : d.settings,
   };
 }
+
+// Reminder lead time is a single number of days now that it's user-editable.
+// [7, 1] was the old built-in default that nobody could change, so it moves to
+// the new default; anything else keeps its furthest lead.
+function normalizeLeads(v) {
+  if (!Array.isArray(v) || !v.length || (v.length === 2 && v[0] === 7 && v[1] === 1)) return [DEFAULT_LEAD_DAYS];
+  const n = Math.max(...v.map(Number).filter(Number.isFinite));
+  return Number.isFinite(n) ? [Math.max(0, Math.min(60, Math.round(n)))] : [DEFAULT_LEAD_DAYS];
+}
+function leadDays() { return (App.data.settings.reminderLeads || [DEFAULT_LEAD_DAYS])[0] ?? DEFAULT_LEAD_DAYS; }
 
 // One subscription ("stream") record.
 function newSubscription() {
@@ -104,6 +115,8 @@ function newSubscription() {
     frequency: 'monthly', category: 'Other', nextChargeDate: '', autoRenews: true,
     paymentLabel: '', status: 'active', lastUsedDate: '', notes: '',
     taxIncluded: true, noticeDays: 0, emailAlert: false,
+    pushAlert: true,                            // ntfy due-soon pushes (opt-in, on by default)
+    billingDay: null,                           // day-of-month the charge falls on (survives month-end clamping)
     isFinite: false, remainingPayments: null,   // short-term recurring: N payments then done
     priceHistory: [], createdAt: now, updatedAt: now,
   };
@@ -344,9 +357,8 @@ function reminderDismissed(id) {
 
 function computeReminders() {
   const out   = [];
-  const leads = (App.data.settings.reminderLeads || [7, 1]).slice().sort((a, b) => b - a);
-  const maxLead = leads.length ? leads[0] : 7;
-  const minLead = leads.length ? leads[leads.length - 1] : 1;
+  const maxLead = leadDays();
+  const minLead = Math.min(1, maxLead);   // 'due' (ember) for today/tomorrow, 'soon' before that
   const push = r => { if (!reminderDismissed(r.id)) out.push(r); };
 
   for (const s of App.data.subscriptions) {
@@ -597,11 +609,11 @@ function mergeById(remoteArr, localArr) {
 
 // ─── Auth callbacks ───────────────────────────────────────────────
 async function onSignedIn(data, isNew) {
-  App.data = mergeData(data); saveLocal(); renderApp();
+  App.data = mergeData(data); saveLocal(); renderApp(); consumeDeepLink();
   toast(isNew ? 'Welcome to Rivulet 🌊' : 'Welcome back — syncing your streams…');
   pushToWorker();
 }
-async function onGuestReady(data) { App.data = mergeData(data); saveLocal(); renderApp(); }
+async function onGuestReady(data) { App.data = mergeData(data); saveLocal(); renderApp(); consumeDeepLink(); }
 
 async function fetchGoogleClientId() {
   const base = getWorkerUrl().replace(/\/+$/, '');
@@ -651,7 +663,7 @@ function markEntering(container) {
 // includes emailAlert (default no) ahead of the email feature.
 const CSV_COLUMNS = ['name', 'amount', 'currency', 'frequency', 'category',
   'nextChargeDate', 'status', 'paymentLabel', 'lastUsedDate', 'noticeDays',
-  'taxIncluded', 'autoRenews', 'emailAlert', 'notes'];
+  'taxIncluded', 'autoRenews', 'emailAlert', 'pushAlert', 'notes'];
 
 function csvCell(v) {
   v = String(v == null ? '' : v);
@@ -660,8 +672,8 @@ function csvCell(v) {
 
 function csvTemplate() {
   const examples = [
-    ['Netflix', '15.49', 'USD', 'monthly', 'Entertainment', '2026-07-15', 'active', 'Visa **4421', '2026-06-22', '0', 'yes', 'yes', 'no', 'Standard plan'],
-    ['Adobe Creative Cloud', '59.99', 'USD', 'monthly', 'Development', '2026-07-02', 'active', 'Amex **11521', '', '30', 'yes', 'yes', 'yes', '30-day cancellation notice required'],
+    ['Netflix', '15.49', 'USD', 'monthly', 'Entertainment', '2026-07-15', 'active', 'Visa **4421', '2026-06-22', '0', 'yes', 'yes', 'no', 'yes', 'Standard plan'],
+    ['Adobe Creative Cloud', '59.99', 'USD', 'monthly', 'Development', '2026-07-02', 'active', 'Amex **11521', '', '30', 'yes', 'yes', 'yes', 'yes', '30-day cancellation notice required'],
   ];
   return [CSV_COLUMNS, ...examples].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
@@ -732,6 +744,9 @@ function importCSV(text) {
     const ar = get(cols, 'autoRenews');
     sub.autoRenews = has('autoRenews') && ar !== '' ? yes(ar) : true;
     sub.emailAlert = yes(get(cols, 'emailAlert'));   // defaults no when blank/missing
+    const pa = get(cols, 'pushAlert');
+    sub.pushAlert = has('pushAlert') && pa !== '' ? yes(pa) : true;   // defaults yes
+    sub.billingDay = parseDate(sub.nextChargeDate)?.getDate() || null;
     sub.notes = get(cols, 'notes');
     sub.priceHistory = [{ date: new Date().toISOString().slice(0, 10), amount, note: 'Imported' }];
     App.data.subscriptions.push(sub);
@@ -1206,17 +1221,34 @@ function sameMonth(a, b) {
 }
 // Forecast cumulative spend over a horizon by walking each active stream's
 // charge dates forward and bucketing converted amounts by month.
-function stepDate(d, freq) {
+//
+// Month-based steps clamp to the end of short months instead of overflowing:
+// a bill on the 31st goes Jan 31 → Feb 28 → Mar 31, not Jan 31 → Mar 3.
+// `day` is the stream's billing day (see subDay); dir = -1 steps backwards.
+function addMonthsClamped(d, n, day) {
+  const t = new Date(d.getFullYear(), d.getMonth() + n, 1);
+  const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  t.setDate(Math.min(day || d.getDate(), last));
+  return t;
+}
+function stepDate(d, freq, day = null, dir = 1) {
   const x = new Date(d);
   switch (freq) {
-    case 'weekly':      x.setDate(x.getDate() + 7);  break;
-    case 'biweekly':    x.setDate(x.getDate() + 14); break;
-    case 'fourweekly':  x.setDate(x.getDate() + 28); break;
-    case 'quarterly':   x.setMonth(x.getMonth() + 3); break;
-    case 'yearly':      x.setFullYear(x.getFullYear() + 1); break;
-    default:            x.setMonth(x.getMonth() + 1);
+    case 'weekly':      x.setDate(x.getDate() + 7 * dir);  return x;
+    case 'biweekly':    x.setDate(x.getDate() + 14 * dir); return x;
+    case 'fourweekly':  x.setDate(x.getDate() + 28 * dir); return x;
+    case 'quarterly':   return addMonthsClamped(d, 3 * dir, day);
+    case 'yearly':      return addMonthsClamped(d, 12 * dir, day);
+    default:            return addMonthsClamped(d, dir, day);
   }
-  return x;
+}
+// The day of the month a stream bills on. Stored once known so a date that
+// was clamped to the 28th can still find its way back to the 31st.
+function subDay(sub) {
+  const n = Number(sub.billingDay);
+  if (Number.isInteger(n) && n >= 1 && n <= 31) return n;
+  const d = parseDate(sub.nextChargeDate);
+  return d ? d.getDate() : null;
 }
 
 // Given a finite stream's nextChargeDate + remainingPayments, return the
@@ -1225,7 +1257,8 @@ function finiteEndDate(sub) {
   if (!sub.isFinite || !(sub.remainingPayments >= 1) || !sub.nextChargeDate) return null;
   let d = parseDate(sub.nextChargeDate);
   if (!d) return null;
-  for (let i = 1; i < sub.remainingPayments; i++) d = stepDate(d, sub.frequency);
+  const day = subDay(sub);
+  for (let i = 1; i < sub.remainingPayments; i++) d = stepDate(d, sub.frequency, day);
   return d;
 }
 
@@ -1260,12 +1293,14 @@ function advanceOverdueDates() {
 
     let remaining = isFin ? s.remainingPayments : null;
     let guard = 0;
+    const day = subDay(s);
+    if (day && s.billingDay !== day) { s.billingDay = day; }   // remember it before any clamping
     // Step forward one billing cycle at a time. For finite streams each step
     // consumes a payment; stop once the plan is exhausted even if still in the
     // past (the final charge already happened).
     while (d < today && guard++ < 3000) {
       if (isFin && remaining <= 1) break;   // last payment already occurred
-      d = stepDate(d, s.frequency);
+      d = stepDate(d, s.frequency, day);
       if (isFin) remaining -= 1;
     }
 
@@ -1293,10 +1328,11 @@ function chargeDatesWithin(sub, start, end) {
   const effectiveEnd = (hardEnd && hardEnd < end) ? new Date(hardEnd.getTime() + 1) : end;
 
   let anchor = parseDate(sub.nextChargeDate) || new Date(start); // no date → from today
+  const day = subDay(sub);
   let guard = 0;
-  while (anchor < start && guard++ < 3000) anchor = stepDate(anchor, sub.frequency);
+  while (anchor < start && guard++ < 3000) anchor = stepDate(anchor, sub.frequency, day);
   let d = new Date(anchor); guard = 0;
-  while (d < effectiveEnd && guard++ < 3000) { out.push(new Date(d)); d = stepDate(d, sub.frequency); }
+  while (d < effectiveEnd && guard++ < 3000) { out.push(new Date(d)); d = stepDate(d, sub.frequency, day); }
   return out;
 }
 
@@ -1332,7 +1368,7 @@ function finitePaymentsBy(sub, cutoff) {
   for (let i = 0; i < sub.remainingPayments && guard++ < 3000; i++) {
     if (d <= cutoff) count++;      // inclusive: on-or-before the cutoff counts
     else break;                    // dates only move forward; once past, done
-    d = stepDate(d, sub.frequency);
+    d = stepDate(d, sub.frequency, subDay(sub));
   }
   return count;
 }
@@ -1603,6 +1639,7 @@ function openSubModal(id = null) {
   $('#sub-notice').value    = sub.noticeDays || '';
   $('#sub-tax').checked      = sub.taxIncluded !== false;
   $('#sub-autorenew').checked = !!sub.autoRenews;
+  $('#sub-push').checked     = sub.pushAlert !== false;
   $('#sub-notes').value     = sub.notes;
   $('#sub-status-msg').textContent = '';
   $('#sub-delete').style.display = id ? '' : 'none';
@@ -1662,6 +1699,8 @@ function saveSubscription() {
     noticeDays: Math.max(0, parseInt($('#sub-notice').value, 10) || 0),
     taxIncluded: $('#sub-tax').checked,
     autoRenews: isFiniteChecked ? false : $('#sub-autorenew').checked,
+    pushAlert: $('#sub-push').checked,
+    billingDay: parseDate($('#sub-next-date').value)?.getDate() || null,
     notes: $('#sub-notes').value.trim(),
     isFinite: isFiniteChecked,
     remainingPayments,
@@ -1722,8 +1761,10 @@ function openSettings() {
   $('#settings-capacity-amount').value = App.data.settings.capacityAmount || '';
   $('#settings-capacity-period').value = App.data.settings.capacityPeriod || 'monthly';
   $('#settings-notify').checked = !!App.data.settings.notifyBrowser;
+  $('#settings-lead').value = leadDays();
   wireAuthSettings();
   openModal('modal-settings');
+  renderNtfySection();
 }
 
 function wireAuthSettings() {
@@ -1744,6 +1785,7 @@ function saveSettings() {
   const capRaw = parseFloat($('#settings-capacity-amount').value);
   App.data.settings.capacityAmount = (Number.isFinite(capRaw) && capRaw > 0) ? capRaw : 0;
   App.data.settings.capacityPeriod = $('#settings-capacity-period').value === 'annual' ? 'annual' : 'monthly';
+  App.data.settings.reminderLeads = normalizeLeads([parseInt($('#settings-lead').value, 10)]);
   const w = $('#settings-worker-url');
   if (w) App.data.workerUrl = w.value.trim().replace(/\/+$/, '');
   markDirty();
@@ -1806,11 +1848,290 @@ function updateFiniteEndLabel() {
   el.textContent = `Last payment: ${label}`;
 }
 
+// ─── Monthly summary ──────────────────────────────────────────────
+// Every scheduled charge for one calendar month, past and future. Opened from
+// the top bar, the Upcoming panel, or an ntfy summary push (?summary=YYYY-MM).
+App.summaryMonth = null;   // { y, m0 } while the modal is showing
+
+// Charge dates of one stream inside [start, end). Unlike chargeDatesWithin
+// this also walks backwards from nextChargeDate, so charges earlier in the
+// month (already advanced past by advanceOverdueDates) still show.
+function chargesInRange(sub, start, end) {
+  const next = parseDate(sub.nextChargeDate);
+  if (!next) return [];
+  const day = subDay(sub);
+  const hardEnd = isFinitePlan(sub) ? finiteEndDate(sub) : null;
+  let d = new Date(next), guard = 0;
+  while (d >= start && guard++ < 3000) d = stepDate(d, sub.frequency, day, -1);
+  const out = []; guard = 0;
+  while (d < end && guard++ < 3000) {
+    if (hardEnd && d > hardEnd) break;
+    if (d >= start) out.push(new Date(d));
+    d = stepDate(d, sub.frequency, day);
+  }
+  return out;
+}
+
+function monthSummary(y, m0) {
+  const start = new Date(y, m0, 1), end = new Date(y, m0 + 1, 1);
+  const rows = [];
+  for (const s of App.data.subscriptions) {
+    if (!isActive(s)) continue;
+    for (const d of chargesInRange(s, start, end)) rows.push({ s, d });
+  }
+  rows.sort((a, b) => (a.d - b.d) || String(a.s.name).localeCompare(String(b.s.name)));
+  const disp = displayCurrency();
+  const total = rows.reduce((t, r) => t + convertAmount(Number(r.s.amount) || 0, r.s.currency, disp), 0);
+  const today = startOfToday();
+  const remaining = rows.filter(r => r.d >= today)
+    .reduce((t, r) => t + convertAmount(Number(r.s.amount) || 0, r.s.currency, disp), 0);
+  return { rows, total, remaining, start };
+}
+
+function openMonthSummary(y, m0) {
+  if (y == null) { const t = new Date(); y = t.getFullYear(); m0 = t.getMonth(); }
+  App.summaryMonth = { y, m0 };
+  renderMonthSummary();
+  openModal('modal-summary');
+}
+
+function shiftSummaryMonth(n) {
+  const { y, m0 } = App.summaryMonth || { y: new Date().getFullYear(), m0: new Date().getMonth() };
+  const d = new Date(y, m0 + n, 1);
+  App.summaryMonth = { y: d.getFullYear(), m0: d.getMonth() };
+  renderMonthSummary();
+}
+
+function renderMonthSummary() {
+  const { y, m0 } = App.summaryMonth;
+  const { rows, total, remaining, start } = monthSummary(y, m0);
+  const today = startOfToday();
+  const isCurrent = sameMonth(start, today);
+  $('#summary-title').textContent = start.toLocaleString(undefined, { month: 'long', year: 'numeric' });
+
+  const head = $('#summary-head');
+  if (!rows.length) {
+    head.innerHTML = '';
+    $('#summary-list').innerHTML = `<p class="muted" style="padding:1.5rem 0;text-align:center;">No bills scheduled this month.</p>`;
+    return;
+  }
+  const n = rows.length;
+  head.innerHTML = `
+    <div class="summary-stat"><span class="summary-stat-label">${n} bill${n === 1 ? '' : 's'}</span>
+      <span class="summary-stat-val">${formatMoney(total)}</span></div>
+    ${isCurrent ? `<div class="summary-stat"><span class="summary-stat-label">Still to come</span>
+      <span class="summary-stat-val">${formatMoney(remaining)}</span></div>` : ''}
+    ${hasMixedCurrencies() ? `<p class="summary-note">Totals converted to ${esc(displayCurrency())} at approximate rates.</p>` : ''}`;
+
+  $('#summary-list').innerHTML = rows.map(({ s, d }) => {
+    const days = Math.round((d - today) / 86400000);
+    const past = days < 0;
+    const when = past ? 'charged' : whenLabel(days);
+    return `
+      <li class="upcoming-row summary-row${past ? ' is-past' : ''}" data-sub="${esc(s.id)}" role="button" tabindex="0">
+        <span class="upcoming-date"><span class="d">${d.getDate()}</span><span class="m">${d.toLocaleString(undefined, { weekday: 'short' })}</span></span>
+        <span><span class="upcoming-name">${esc(s.name || 'Untitled')}</span><br>
+          <span class="upcoming-when ${!past && days <= 7 ? 'soon' : ''}">${when}${isFinitePlan(s) ? ' · payment plan' : ''}</span></span>
+        <span class="upcoming-amt">${formatMoney(s.amount, s.currency)}</span>
+      </li>`;
+  }).join('');
+
+  $$('#summary-list .summary-row').forEach(row => {
+    const open = () => { closeModal('modal-summary'); openSubModal(row.dataset.sub); };
+    row.addEventListener('click', open);
+    row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+  });
+  markEntering($('#summary-list'));
+}
+
+// ─── Deep links from ntfy pushes ──────────────────────────────────
+//   ?summary=YYYY-MM → that month's summary    ?open=reminders → reminders
+// Read once at boot and stripped from the address bar; acted on once the app
+// has data (after boot, or after sign-in when this device starts signed out).
+function readDeepLink() {
+  let q;
+  try { q = new URLSearchParams(location.search); } catch { return null; }
+  let link = null;
+  const m = /^(\d{4})-(\d{2})$/.exec(q.get('summary') || '');
+  if (m && +m[2] >= 1 && +m[2] <= 12) link = { type: 'summary', y: +m[1], m0: +m[2] - 1 };
+  else if (q.get('open') === 'reminders') link = { type: 'reminders' };
+  if (q.has('summary') || q.has('open')) {
+    q.delete('summary'); q.delete('open');
+    const rest = q.toString();
+    try { history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash); } catch {}
+  }
+  return link;
+}
+
+function consumeDeepLink() {
+  const link = App.pendingLink;
+  if (!link || !App.data) return;
+  App.pendingLink = null;
+  if (link.type === 'summary') openMonthSummary(link.y, link.m0);
+  else if (link.type === 'reminders') openReminders();
+}
+
+// ─── ntfy push notifications (sent by the Worker's cron) ──────────
+// Settings live on the Worker at notify:<key>, outside the synced profile, so
+// the cron's bookkeeping never collides with app syncs. Bills, lead days and
+// per-stream opt-ins are read from the profile the app already syncs.
+const deviceTz    = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
+const randomTopic = () => 'rivulet-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b % 36).toString(36)).join('');
+const appUrl      = () => location.origin + location.pathname;
+
+function ntfyDefaults() {
+  return { enabled: false, server: 'https://ntfy.sh', topic: randomTopic(), token: '', tz: deviceTz(),
+    dueEnabled: true, dueTime: '09:00', summaryEnabled: true, summaryTime: '19:00', details: true };
+}
+
+async function ntfyFetch(method, suffix, obj, _retried = false) {
+  const base = getWorkerUrl().replace(/\/+$/, ''), token = App.data?.userToken;
+  if (!base || !token) throw new Error('Set a Worker URL first.');
+  const body = obj ? JSON.stringify(obj) : '';
+  const auth = await Auth._authHeaders(method, token, body);
+  if (!auth) throw new Error('Couldn’t sign the request — sign in again.');
+  const res = await fetch(`${base}/notify/${encodeURIComponent(token)}${suffix}`, {
+    method, headers: { ...(obj ? { 'Content-Type': 'application/json' } : {}), ...auth }, body: obj ? body : undefined,
+  });
+  if ((res.status === 401 || res.status === 403) && !_retried && Auth.isGoogleAccount()) {
+    if (await Auth.refreshGoogleToken()) return ntfyFetch(method, suffix, obj, true);
+  }
+  const data = await res.json().catch(() => ({}));
+  return { res, data };
+}
+
+function ntfyMsg(text, kind = '') {
+  const el = $('#ntfy-msg');
+  el.textContent = text;
+  el.className = `ntfy-msg ${kind}`;
+}
+
+const fmtHM = hm => { const [a, b] = hm.split(':').map(Number); return new Date(2000, 0, 1, a, b).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); };
+
+function describeNtfy(n) {
+  if (!n.enabled) return 'Push notifications are off.';
+  const parts = [];
+  if (n.dueEnabled) parts.push(`bills coming due at ${fmtHM(n.dueTime)}`);
+  if (n.summaryEnabled) parts.push(`the monthly summary at ${fmtHM(n.summaryTime)} the evening before the 1st`);
+  const what = parts.length ? parts.join(', and ') : 'nothing (both kinds are off)';
+  return `On — ${what} (${n.tz.replace(/_/g, ' ')}).${n.lastError ? ' Last attempt failed: ' + n.lastError : ''}`;
+}
+
+function fillNtfy(n) {
+  $('#ntfy-enabled').checked = !!n.enabled;
+  $('#ntfy-due').checked = n.dueEnabled !== false;
+  $('#ntfy-due-time').value = n.dueTime || '09:00';
+  $('#ntfy-summary').checked = n.summaryEnabled !== false;
+  $('#ntfy-summary-time').value = n.summaryTime || '19:00';
+  $('#ntfy-details').checked = n.details !== false;
+  const sel = $('#ntfy-tz');
+  if (!sel.options.length) {
+    let zones = [];
+    try { zones = Intl.supportedValuesOf('timeZone'); } catch {}
+    if (!zones.includes(deviceTz())) zones.unshift(deviceTz());
+    sel.innerHTML = zones.map(z => `<option value="${esc(z)}">${esc(z.replace(/_/g, ' '))}</option>`).join('');
+  }
+  if (![...sel.options].some(o => o.value === n.tz)) sel.insertAdjacentHTML('afterbegin', `<option value="${esc(n.tz)}">${esc(n.tz)}</option>`);
+  sel.value = n.tz;
+  $('#ntfy-server').value = n.server || 'https://ntfy.sh';
+  $('#ntfy-topic').value = n.topic || randomTopic();
+  $('#ntfy-token').value = n.token || '';
+  $('#ntfy-lead-note').textContent = leadDays() === 1 ? '1 day' : `${leadDays()} days`;
+  $('#ntfy-opts').hidden = !n.enabled;
+}
+
+function readNtfy() {
+  return {
+    enabled:        $('#ntfy-enabled').checked,
+    dueEnabled:     $('#ntfy-due').checked,
+    dueTime:        $('#ntfy-due-time').value || '09:00',
+    summaryEnabled: $('#ntfy-summary').checked,
+    summaryTime:    $('#ntfy-summary-time').value || '19:00',
+    details:        $('#ntfy-details').checked,
+    tz:             $('#ntfy-tz').value || deviceTz(),
+    server:         $('#ntfy-server').value.trim() || 'https://ntfy.sh',
+    topic:          $('#ntfy-topic').value.trim(),
+    token:          $('#ntfy-token').value.trim(),
+    appUrl:         appUrl(),
+  };
+}
+
+async function renderNtfySection() {
+  const show = !Auth.isGuest() && !!getWorkerUrl();
+  $('#ntfy-section').hidden = !show;
+  $('#ntfy-off').hidden = show;
+  if (!show) return;
+  ntfyMsg('Loading…');
+  try {
+    const { res, data } = await ntfyFetch('GET', '');
+    const n = res.ok ? { ...ntfyDefaults(), ...(data.value || {}) } : ntfyDefaults();
+    fillNtfy(n);
+    ntfyMsg(res.ok ? describeNtfy(n) : (res.status === 404 ? 'Push notifications are off.' : `Couldn’t load settings (HTTP ${res.status}).`),
+      res.ok || res.status === 404 ? '' : 'bad');
+  } catch (e) {
+    fillNtfy(ntfyDefaults());
+    ntfyMsg(e.message || 'Couldn’t reach your Worker.', 'bad');
+  }
+}
+
+function ntfyInputError(n) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(n.topic)) return 'Topic: letters, numbers, - or _ only (up to 64).';
+  if (!/^https:\/\//i.test(n.server)) return 'The ntfy server must start with https://';
+  return '';
+}
+
+async function saveNtfy() {
+  const n = readNtfy();
+  const err = ntfyInputError(n);
+  if (err) return ntfyMsg(err, 'bad');
+  $('#ntfy-save').disabled = true;
+  try {
+    // The Worker reads lead days and per-stream opt-ins from the synced
+    // profile, so flush any pending edits first.
+    if (App.data.pendingSync) await pushToWorker();
+    const { res, data } = await ntfyFetch('PUT', '', n);
+    if (res.ok && data.ok) { fillNtfy({ ...ntfyDefaults(), ...data.value }); ntfyMsg('Saved. ' + describeNtfy(data.value), 'good'); }
+    else ntfyMsg(data.error || `Couldn’t save (HTTP ${res.status}).`, 'bad');
+  } catch (e) { ntfyMsg(e.message || 'Couldn’t reach your Worker.', 'bad'); }
+  finally { $('#ntfy-save').disabled = false; }
+}
+
+async function testNtfy() {
+  const n = readNtfy();
+  const err = ntfyInputError(n);
+  if (err) return ntfyMsg(err, 'bad');
+  $('#ntfy-test').disabled = true;
+  ntfyMsg('Sending…');
+  try {
+    const { res, data } = await ntfyFetch('POST', '/test', n);
+    if (res.ok && data.ok) ntfyMsg('Test sent — check the ntfy app.', 'good');
+    else ntfyMsg(data.error || `Couldn’t send (HTTP ${res.status}).`, 'bad');
+  } catch (e) { ntfyMsg(e.message || 'Couldn’t reach your Worker.', 'bad'); }
+  finally { $('#ntfy-test').disabled = false; }
+}
+
 // ─── Event wiring ─────────────────────────────────────────────────
 function wireEvents() {
   $('#btn-settings').addEventListener('click', openSettings);
   $('#btn-theme').addEventListener('click', toggleTheme);
   $('#btn-reminders').addEventListener('click', openReminders);
+  $('#btn-summary').addEventListener('click', () => openMonthSummary());
+  $('#upcoming-month').addEventListener('click', () => openMonthSummary());
+  $('#summary-prev').addEventListener('click', () => shiftSummaryMonth(-1));
+  $('#summary-next').addEventListener('click', () => shiftSummaryMonth(1));
+  $('#summary-today').addEventListener('click', () => openMonthSummary());
+
+  // settings: ntfy push notifications
+  $('#ntfy-enabled').addEventListener('change', e => { $('#ntfy-opts').hidden = !e.target.checked; });
+  $('#ntfy-save').addEventListener('click', saveNtfy);
+  $('#ntfy-test').addEventListener('click', testNtfy);
+  $('#ntfy-copy').addEventListener('click', () => navigator.clipboard?.writeText($('#ntfy-topic').value).then(() => toast('Topic copied')));
+  $('#settings-lead').addEventListener('change', e => {
+    App.data.settings.reminderLeads = normalizeLeads([parseInt(e.target.value, 10)]);
+    e.target.value = leadDays();
+    $('#ntfy-lead-note').textContent = leadDays() === 1 ? '1 day' : `${leadDays()} days`;
+    markDirty(); renderRemindersBadge();
+  });
   $('#btn-import').addEventListener('click', openImport);
   $('#btn-add').addEventListener('click', () => openSubModal());
   $('#btn-add-empty').addEventListener('click', () => openSubModal());
@@ -1925,6 +2246,7 @@ function wireEvents() {
 
 // ─── Boot ─────────────────────────────────────────────────────────
 async function boot() {
+  App.pendingLink = readDeepLink();
   const stored = ls.get(STORAGE_KEY);
   App.data = stored ? mergeData(stored) : defaultData();
 
@@ -1974,6 +2296,7 @@ async function boot() {
   if (!Auth.isGuest()) startSyncPing();
   maybeSync();
   maybeNotify();
+  consumeDeepLink();
 }
 
 document.addEventListener('DOMContentLoaded', boot);
